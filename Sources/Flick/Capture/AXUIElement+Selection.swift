@@ -96,7 +96,7 @@ extension AXUIElement {
     }
 
     /// Focused-element `kAXSelectedTextAttribute` only — no systemwide or windows-walk
-    /// fallbacks. Supplements the Chrome AppleScript path so native UI (omnibox) selection
+    /// fallbacks. Supplements the Chrome Apple Event path so native UI (omnibox) selection
     /// still works when the renderer AX tree is absent.
     static func selectedTextInFocusedNativeElement(of pid: pid_t) -> String? {
         guard AXIsProcessTrusted() else { return nil }

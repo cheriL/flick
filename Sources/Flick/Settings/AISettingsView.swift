@@ -186,7 +186,7 @@ struct AISettingsView: View {
 }
 
 /// Launches Chrome with `--force-renderer-accessibility` so its renderer exposes web content
-/// to AX. Fallback for when Chrome's AppleScript path is unavailable (dev setting off /
+/// to AX. Fallback for when Chrome's Apple Event path is unavailable (dev setting off /
 /// Automation denied); without the flag Chrome's AX tree has no `AXWebArea`.
 enum ChromeLaunch {
     static func launchWithAccessibilityFlag() {

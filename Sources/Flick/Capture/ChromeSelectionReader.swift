@@ -21,24 +21,64 @@ enum ChromeSelectionJS {
 })()
 """
 
-    static var source: String {
-        appleScriptSource(jsLiteral: applescriptLiteral(for: payload))
+}
+
+// MARK: - Apple Event
+
+/// Four-character Apple Event code; Swift has no `'CrSu'` literal.
+func fourCC(_ code: String) -> UInt32 {
+    code.utf8.reduce(0) { $0 << 8 | UInt32($1) }
+}
+
+/// Chrome's `execute javascript` command (`scripting.sdef`: `CrSu` / `ExJa`), addressed
+/// by pid: `tell application "Google Chrome"` resolves by bundle id, so any other
+/// Chrome process — a headless instance, say — can answer instead.
+enum ChromeExecuteEvent {
+    /// `AESendMessage` counts ticks (1/60 s): 2 s.
+    static let timeoutTicks = 120
+
+    static let sendMode = AESendMode(kAEWaitReply | kAECanInteract | kAECanSwitchLayer)
+
+    static func make(pid: pid_t, javascript: String) -> NSAppleEventDescriptor? {
+        guard let tab = activeTab() else { return nil }
+        let event = NSAppleEventDescriptor(
+            eventClass: fourCC("CrSu"), eventID: fourCC("ExJa"),
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(tab, forKeyword: keyDirectObject)
+        event.setParam(NSAppleEventDescriptor(string: javascript), forKeyword: fourCC("JvSc"))
+        return event
     }
 
-    static func applescriptLiteral(for js: String) -> String {
-        var escaped = js
-        escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\")
-        escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
-        escaped = escaped.replacingOccurrences(of: "\n", with: " ")
-        return "\"\(escaped)\""
+    /// `front window's active tab`.
+    private static func activeTab() -> NSAppleEventDescriptor? {
+        guard
+            let window = objectSpecifier(
+                want: fourCC("cwin"), container: nil,
+                form: DescType(formAbsolutePosition), keyData: NSAppleEventDescriptor(int32: 1)),
+            let tab = objectSpecifier(
+                want: fourCC("CrTb"), container: window,
+                form: DescType(formPropertyID), keyData: NSAppleEventDescriptor(typeCode: fourCC("acTa")))
+        else { return nil }
+        return tab
     }
 
-    static func appleScriptSource(jsLiteral: String) -> String {
-        """
-        with timeout of 2 seconds
-            tell application "Google Chrome" to execute front window's active tab javascript \(jsLiteral)
-        end timeout
-        """
+    private static func objectSpecifier(
+        want: DescType, container: NSAppleEventDescriptor?, form: DescType, keyData: NSAppleEventDescriptor
+    ) -> NSAppleEventDescriptor? {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: want), forKeyword: AEKeyword(keyAEDesiredClass))
+        record.setDescriptor(container ?? .null(), forKeyword: AEKeyword(keyAEContainer))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: form), forKeyword: AEKeyword(keyAEKeyForm))
+        record.setDescriptor(keyData, forKeyword: AEKeyword(keyAEKeyData))
+        guard let desc = record.aeDesc else { return nil }
+        var specifier = AEDesc()
+        let status = desc.withMemoryRebound(to: AEDesc.self, capacity: 1) {
+            AECoerceDesc($0, typeObjectSpecifier, &specifier)
+        }
+        guard status == noErr else { return nil }
+        return NSAppleEventDescriptor(aeDescNoCopy: &specifier)
     }
 }
 
@@ -75,7 +115,7 @@ enum ChromeScriptFailureClassifier {
 
 // MARK: - Engine
 
-/// Pure state machine: no AppleScript, no threads. All reader behaviour is testable here.
+/// Pure state machine: no Apple Events, no threads. All reader behaviour is testable here.
 struct ChromeSelectionEngine {
     enum Status: Equatable {
         case idle
@@ -141,23 +181,29 @@ protocol ChromeSelectionReading: AnyObject {
 }
 
 /// Polls Chrome's active-tab selection on a background queue and caches it for the
-/// synchronous `SelectionProvider` to read. `NSAppleScript.executeAndReturnError` blocks
-/// with a default reply timeout near a minute, so it must never run on the main thread.
+/// synchronous `SelectionProvider` to read. `AESendMessage` blocks until the reply or
+/// the 2 s timeout, so it must never run on the main thread.
 final class ChromeSelectionReader: ChromeSelectionReading {
-    typealias Executor = (String) throws -> String
+    typealias Executor = (_ pid: pid_t, _ javascript: String) throws -> String
 
-    static let liveExecutor: Executor = { source in
-        guard let script = NSAppleScript(source: source) else {
-            throw ChromeScriptError(number: 0, message: "NSAppleScript init failed")
+    static let liveExecutor: Executor = { pid, javascript in
+        guard let event = ChromeExecuteEvent.make(pid: pid, javascript: javascript),
+              let desc = event.aeDesc else {
+            throw ChromeScriptError(number: 0, message: "event build failed")
         }
-        var errorInfo: NSDictionary?
-        let output = script.executeAndReturnError(&errorInfo)
-        if let errorInfo {
-            let number = (errorInfo[NSAppleScript.errorNumber] as? Int) ?? 0
-            let message = (errorInfo[NSAppleScript.errorMessage] as? String) ?? ""
-            throw ChromeScriptError(number: number, message: message)
+        var reply = AEDesc()
+        let status = desc.withMemoryRebound(to: AEDesc.self, capacity: 1) {
+            AESendMessage($0, &reply, ChromeExecuteEvent.sendMode, ChromeExecuteEvent.timeoutTicks)
         }
-        return output.stringValue ?? ""
+        guard status == noErr else {
+            throw ChromeScriptError(number: Int(status), message: "send failed")
+        }
+        let result = NSAppleEventDescriptor(aeDescNoCopy: &reply)
+        if let number = result.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value, number != 0 {
+            let message = result.paramDescriptor(forKeyword: keyErrorString)?.stringValue ?? ""
+            throw ChromeScriptError(number: Int(number), message: message)
+        }
+        return result.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
     }
 
     private let executor: Executor
@@ -216,7 +262,6 @@ final class ChromeSelectionReader: ChromeSelectionReading {
 
     private func tick() {
         guard let pid = activePID else { return }
-        // `tell application` relaunches a quit target — guard the pid before every send.
         guard kill(pid, 0) == 0 else {
             record(result: .failure(ChromeScriptError(number: -600, message: "pid gone")))
             return
@@ -227,7 +272,7 @@ final class ChromeSelectionReader: ChromeSelectionReading {
         guard attempt else { return }
         let result: Result<String, ChromeScriptError>
         do {
-            let raw = try executor(ChromeSelectionJS.source)
+            let raw = try executor(pid, ChromeSelectionJS.payload)
             result = .success(String(raw.prefix(10_000)))
         } catch let error as ChromeScriptError {
             result = .failure(error)

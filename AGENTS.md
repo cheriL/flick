@@ -37,9 +37,9 @@ Before re-launching during debugging, **explicitly tell the user**:
 
 Do not auto-launch first. This is a recorded project constraint.
 
-The Automation (Apple Events) grant for Chrome works the same way: TCC keys off
-the ad-hoc cdhash, so every rebuild invalidates it and the first Chrome capture
-re-prompts.
+The Automation (Apple Events) grant for Chrome survives rebuilds (macOS 26.6), so
+the first Chrome capture only prompts when the grant is missing; `tccutil reset
+AppleEvents com.cheriL.flick` re-tests the prompt.
 
 ## Known pitfalls
 
@@ -88,11 +88,15 @@ before chasing behaviour that has a known cause.
   `scripts/start-chrome.sh` and the settings "General → Chrome AX Mode" button
   launch Chrome with the flag.
   Chrome itself no longer needs the flag: when frontmost, `RoutedSelectionProvider`
-  reads the active tab's selection via AppleScript `execute javascript`
-  (`ChromeSelectionReader.swift`, background-poll + cached) — needs Chrome's
-  one-time "Allow JavaScript from Apple Events" setting plus the Automation
-  prompt. The flag path stays as fallback (setting off / permission denied)
-  and for other Chromium/Electron apps.
+  reads the active tab's selection via Chrome's `execute javascript` Apple Event,
+  addressed to the frontmost Chrome pid (`ChromeSelectionReader.swift`,
+  background-poll + cached). Don't switch back to `tell application "Google Chrome"`:
+  that resolves by bundle id, so a second Chrome process (a headless instance with
+  `--user-data-dir`, say) answers instead and reports `jsDisabled`. Needs Chrome's
+  one-time "Allow JavaScript from Apple Events" setting plus the Automation prompt.
+  The flag path stays as fallback (setting off / permission denied) and for other
+  Chromium/Electron apps. Flick's own logs: `/usr/bin/log show --last 1h --predicate
+  'subsystem == "com.cheriL.flick"'` (zsh's `log` is a builtin).
 
 - **`for _ in 0..<maxDepth` around a queue pop is a bug, not a depth
   limit.** It caps the number of *iterations* (and so nodes examined),
@@ -132,8 +136,8 @@ Sources/Flick/
   Capture/                              # text-selection via Accessibility API
     TextSelectionMonitor.swift
     AXUIElement+Selection.swift
-    ChromeSelectionReader.swift         # Chrome selection via AppleScript (background poll)
-    RoutedSelectionProvider.swift       # frontmost-app routing: Chrome → AppleScript, rest → AX
+    ChromeSelectionReader.swift         # Chrome selection via PID-addressed Apple Event (background poll)
+    RoutedSelectionProvider.swift       # frontmost-app routing: Chrome → Apple Event, rest → AX
   UI/                                   # SwiftUI surfaces
     FloatingPanelController.swift       # near-cursor panel host
     SelectableText.swift                # NSTextView-backed selectable text (macOS 26 pitfall)

@@ -2,27 +2,56 @@ import Foundation
 import Testing
 @testable import Flick
 
-@Suite final class ChromeSelectionJSTests {
-    @Test func escapesQuotesAndBackslashes() {
-        let literal = ChromeSelectionJS.applescriptLiteral(for: "say \"hi\" \\ done")
-        #expect(literal == "\"say \\\"hi\\\" \\\\ done\"")
+@Suite final class ChromeExecuteEventTests {
+    /// Object specifier as its `want` / `from` / `form` / `seld` record.
+    private func record(of specifier: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+        let desc = try #require(specifier.aeDesc)
+        var record = AEDesc()
+        let status = desc.withMemoryRebound(to: AEDesc.self, capacity: 1) {
+            AECoerceDesc($0, typeAERecord, &record)
+        }
+        try #require(status == noErr)
+        return NSAppleEventDescriptor(aeDescNoCopy: &record)
     }
 
-    @Test func leavesSingleQuotesUntouched() {
-        #expect(ChromeSelectionJS.applescriptLiteral(for: "it's") == "\"it's\"")
+    private func pid(of target: NSAppleEventDescriptor) throws -> pid_t {
+        let desc = try #require(target.aeDesc)
+        var pid: pid_t = 0
+        let status = desc.withMemoryRebound(to: AEDesc.self, capacity: 1) {
+            AEGetDescData($0, &pid, MemoryLayout<pid_t>.size)
+        }
+        try #require(status == noErr)
+        return pid
     }
 
-    @Test func payloadLiteralIsSingleLineWithBothBranches() {
-        let literal = ChromeSelectionJS.applescriptLiteral(for: ChromeSelectionJS.payload)
-        #expect(!literal.contains("\n"))
-        #expect(literal.contains("getSelection()"))
-        #expect(literal.contains("selectionStart"))
+    @Test func payloadCoversDOMAndInputSelection() {
+        #expect(ChromeSelectionJS.payload.contains("getSelection()"))
+        #expect(ChromeSelectionJS.payload.contains("selectionStart"))
     }
 
-    @Test func sourceEmbedsLiteralInTellBlock() {
-        let source = ChromeSelectionJS.appleScriptSource(jsLiteral: "\"x\"")
-        #expect(source.contains("tell application \"Google Chrome\" to execute front window's active tab javascript \"x\""))
-        #expect(source.contains("with timeout of 2 seconds"))
+    // Codes from Chrome's scripting.sdef.
+    @Test func eventIsExecuteJavaScriptAddressedToTheChromePID() throws {
+        let event = try #require(ChromeExecuteEvent.make(pid: 4242, javascript: "1+1"))
+        #expect(event.eventClass == fourCC("CrSu"))
+        #expect(event.eventID == fourCC("ExJa"))
+        #expect(event.paramDescriptor(forKeyword: fourCC("JvSc"))?.stringValue == "1+1")
+
+        let target = try #require(event.attributeDescriptor(forKeyword: keyAddressAttr))
+        #expect(target.descriptorType == typeKernelProcessID)
+        try #expect(pid(of: target) == 4242)
+
+        // front window's active tab
+        let direct = try #require(event.paramDescriptor(forKeyword: keyDirectObject))
+        #expect(direct.descriptorType == typeObjectSpecifier)
+        let tab = try record(of: direct)
+        #expect(tab.forKeyword(AEKeyword(keyAEDesiredClass))?.typeCodeValue == fourCC("CrTb"))
+        #expect(tab.forKeyword(AEKeyword(keyAEKeyForm))?.enumCodeValue == DescType(formPropertyID))
+        #expect(tab.forKeyword(AEKeyword(keyAEKeyData))?.typeCodeValue == fourCC("acTa"))
+        let container = try #require(tab.forKeyword(AEKeyword(keyAEContainer)))
+        let window = try record(of: container)
+        #expect(window.forKeyword(AEKeyword(keyAEDesiredClass))?.typeCodeValue == fourCC("cwin"))
+        #expect(window.forKeyword(AEKeyword(keyAEKeyForm))?.enumCodeValue == DescType(formAbsolutePosition))
+        #expect(window.forKeyword(AEKeyword(keyAEKeyData))?.int32Value == 1)
     }
 }
 
@@ -123,7 +152,7 @@ import Testing
     @Test func duplicateSetActiveDoesNotStarvePollTimer() async {
         let counter = Counter()
         let reader = ChromeSelectionReader(
-            executor: { _ in
+            executor: { _, _ in
                 counter.increment()
                 return ""
             },

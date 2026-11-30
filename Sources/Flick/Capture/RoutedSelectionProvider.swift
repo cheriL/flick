@@ -1,8 +1,9 @@
 import AppKit
 
-/// Routes selection capture by frontmost app: Chrome reads via AppleScript (no AX tree
-/// needed), everything else reads via AX. When the AppleScript path is unavailable the
-/// router falls back to full AX, matching the pre-routing single-provider behaviour.
+/// Routes selection capture by frontmost app: Chrome reads via an Apple Event to its pid
+/// (no AX tree needed), everything else reads via AX. When the Apple Event path is
+/// unavailable the router falls back to full AX, matching the pre-routing single-provider
+/// behaviour.
 final class RoutedSelectionProvider: SelectionProvider {
     static let chromeBundleID = "com.google.Chrome"
 
